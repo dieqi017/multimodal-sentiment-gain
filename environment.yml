@@ -1,0 +1,17 @@
+name: msa
+variables:
+  PYTHONNOUSERSITE: "1"
+channels:
+  - conda-forge
+  - nodefaults
+dependencies:
+  - python=3.10
+  - pip
+  - pip:
+      - --extra-index-url https://download.pytorch.org/whl/cu118
+      - torch==2.7.1+cu118
+      - torchvision==0.22.1+cu118
+      - transformers==4.57.1
+      - av==15.1.0
+      - numpy>=1.26,<3
+      - Pillow>=10,<13

@@ -38,6 +38,7 @@ Desktop.ini
 
 # Data and pretrained resources
 /data/
+/ch-sims2s/
 /datasets/
 /raw/
 /processed/

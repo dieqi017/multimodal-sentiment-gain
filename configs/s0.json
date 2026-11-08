@@ -1,0 +1,11 @@
+{
+  "backbones": {
+    "text": {"id": "hfl/chinese-roberta-wwm-ext", "revision": "5c58d0b8ec1d9014354d691c538661bf00bfdb44", "safetensors": false},
+    "audio": {"id": "microsoft/wavlm-base-plus", "revision": "4c66d4806a428f2e922ccfa1a962776e232d487b", "safetensors": false},
+    "vision": {"id": "google/vit-base-patch16-224-in21k", "revision": "b4569560a39a0f1af58e3ddaf17facf20ab919b0", "safetensors": true}
+  },
+  "profiles": {
+    "smoke": {"epochs": 1, "patience": 1, "micro_batch": 1, "effective_batch": 4, "train_text": false, "av_layers": 0, "encoder_lr": 0.00001, "head_lr": 0.0003},
+    "hpc": {"epochs": 30, "patience": 6, "micro_batch": 1, "effective_batch": 32, "train_text": true, "av_layers": 2, "encoder_lr": 0.00001, "head_lr": 0.0001}
+  }
+}
