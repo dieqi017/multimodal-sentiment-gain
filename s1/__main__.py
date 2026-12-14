@@ -61,6 +61,8 @@ def execute(args):
         raise ValueError("expected BF16, AdamW and MSE")
     if args.profile == "pilot":
         cfg.update(epochs=2, effective_batch=4)
+    if args.micro_batch is not None:
+        cfg["micro_batch"] = args.micro_batch
     if min(cfg[k] for k in ("epochs", "patience", "micro_batch", "effective_batch")) < 1 or (
             cfg["effective_batch"] % cfg["micro_batch"]):
         raise ValueError("invalid training budget")
@@ -105,6 +107,7 @@ def main():
     parser.add_argument("--cache-manifest", type=Path, required=True)
     parser.add_argument("--run-dir", type=Path, required=True)
     parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--micro-batch", type=int)
     args = parser.parse_args()
     args.run_dir.parent.mkdir(parents=True, exist_ok=True)
     with FileLock(str(args.run_dir) + ".lock", timeout=0):

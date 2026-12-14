@@ -20,7 +20,7 @@ def padded(sequences):
 
 def compress_audio(sequence, limit):
     if len(sequence) <= limit:
-        return sequence
+        return sequence.float()
     return torch.stack([part.float().mean(0) for part in sequence.tensor_split(limit)])
 
 

@@ -49,8 +49,10 @@ def summarize(rows, fixed, seed):
     boot = totals[draws].sum(axis=1) / counts[draws].sum(axis=1, keepdims=True)
     intervals = np.percentile(boot, [2.5, 97.5], axis=0)
     table = []
+    labels = [row["label"] for row in rows]
     for i, name in enumerate(METHODS):
         table.append(dict(method=name, mae=float(errors[:, i].mean()),
+                          pearson_label=correlation(labels, [row[f"pred_{name}"] for row in rows]),
                           gain_vs_best_fixed=float(gains[:, i].mean()),
                           ci_low=float(intervals[0, i]), ci_high=float(intervals[1, i])))
     return dict(clips=len(rows), videos=len(videos), best_fixed=fixed, metrics=table,

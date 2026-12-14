@@ -5,7 +5,7 @@ import time
 import numpy as np
 import torch
 
-from s0.io import write_csv, write_json
+from s0.io import read_csv, write_csv, write_json
 from s0.training import (load, load_weights, lr_schedule, make_loader, make_optimizer,
                          restore_rng, rng_state, save, seed_all, train_epoch, trainable_weights)
 from .model import S1Regressor, regression_loss
@@ -27,6 +27,10 @@ def predict(model, dataset, batch_size):
     return outputs
 
 
+def publish_best(run, kind, inputs, best, weights):
+    save(run / "best.pt", dict(format=1, kind=kind, inputs=inputs, **best, weights=weights))
+
+
 def fit(kind, run, inputs, train, early):
     config = inputs["config"]
     seed = config["seed"]
@@ -40,6 +44,7 @@ def fit(kind, run, inputs, train, early):
     steps = math.ceil(len(train) / effective) * cfg["epochs"]
     scheduler = lr_schedule(optimizer, steps, False, cfg["warmup_fraction"])
     last = run / "last.pt"
+    curve = run / "curve.csv"
     history = []
     best = None
     if last.exists():
@@ -51,6 +56,15 @@ def fit(kind, run, inputs, train, early):
         scheduler.load_state_dict(state["scheduler"])
         restore_rng(state["rng"])
         history, best = state["history"], state["best"]
+        # last.pt 先提交。若写最优权重前被中断，最新轮本身就能重建 best.pt。
+        if best["epoch"] == len(history):
+            publish_best(run, kind, inputs, best, state["weights"])
+        if curve.exists():
+            recorded = read_csv(curve)
+            if len(recorded) == len(history):
+                for field in ("checkpoint_seconds", "epoch_seconds"):
+                    value = recorded[-1][field]
+                    history[-1][field] = float(value) if value else None
         del state
 
     for epoch in range(len(history) + 1, cfg["epochs"] + 1):
@@ -73,18 +87,24 @@ def fit(kind, run, inputs, train, early):
                             optimizer_steps=updates, train_seconds=elapsed,
                             train_clips_per_second=len(train) / elapsed,
                             early_seconds=time.perf_counter() - start - elapsed,
-                            peak_allocated_mib=torch.cuda.max_memory_allocated() / 2**20))
+                            peak_allocated_mib=torch.cuda.max_memory_allocated() / 2**20,
+                            checkpoint_seconds=None, epoch_seconds=None))
+        save_start = time.perf_counter()
         weights = trainable_weights(model)
         if best is None or score < best["score"]:
-            best = dict(epoch=epoch, score=score, mae=scores, weights=weights)
-        # 最优权重与最新训练状态一起原子保存，避免中断后跨轮次错配。
+            best = dict(epoch=epoch, score=score, mae=scores)
         save(last, dict(format=1, kind=kind, inputs=inputs, history=history, best=best,
                         weights=weights, optimizer=optimizer.state_dict(),
                         scheduler=scheduler.state_dict(), rng=rng_state(torch.device("cuda"))))
+        if best["epoch"] == epoch:
+            publish_best(run, kind, inputs, best, weights)
+        history[-1]["checkpoint_seconds"] = time.perf_counter() - save_start
+        history[-1]["epoch_seconds"] = time.perf_counter() - start
+        write_csv(curve, list(history[0]), history)
         print(kind, history[-1], flush=True)
 
-    save(run / "best.pt", dict(format=1, kind=kind, inputs=inputs, **best))
-    write_csv(run / "curve.csv", list(history[0]), history)
+    if not curve.exists() or len(read_csv(curve)) != len(history):
+        write_csv(curve, list(history[0]), history)
     summary = dict(kind=kind, best_epoch=best["epoch"], early_mae=best["mae"],
                    selection_mae=best["score"], epochs=len(history),
                    trainable_parameters=sum(p.numel() for p in model.parameters() if p.requires_grad),
