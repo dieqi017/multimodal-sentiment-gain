@@ -1,0 +1,43 @@
+{
+  "dataset": {
+    "id": "ch-sims-v2s",
+    "manifest_sha256": "baa5e7694e04afd9abe239160ed64f369efb865000a6774689556ef3752bb23b",
+    "train_role": "a_fit",
+    "early_stop_role": "a_early_stop",
+    "primary_dev_role": "c_main",
+    "full_dev_roles": ["c_main", "c_b_overlap"]
+  },
+  "seed": 42,
+  "backbones": {
+    "text": {"id": "hfl/chinese-roberta-wwm-ext", "revision": "5c58d0b8ec1d9014354d691c538661bf00bfdb44", "safetensors": false},
+    "audio": {"id": "microsoft/wavlm-base-plus", "revision": "4c66d4806a428f2e922ccfa1a962776e232d487b", "safetensors": false},
+    "vision": {"id": "google/vit-base-patch16-224-in21k", "revision": "b4569560a39a0f1af58e3ddaf17facf20ab919b0", "safetensors": true}
+  },
+  "inputs": {
+    "text": {"max_tokens": 128},
+    "audio": {"sample_rate": 16000, "max_window_seconds": 10, "max_temporal_tokens": 32},
+    "vision": {"max_frames": 8, "image_size": 224}
+  },
+  "model": {
+    "projection_dim": 128,
+    "attention_heads": 4,
+    "regression_hidden_dim": 128,
+    "dropout": 0.1,
+    "train_text": true,
+    "av_layers": 2
+  },
+  "training": {
+    "loss": "mse",
+    "optimizer": "adamw",
+    "encoder_lr": 0.00002,
+    "head_lr": 0.0003,
+    "weight_decay": 0.01,
+    "warmup_fraction": 0.1,
+    "max_grad_norm": 1.0,
+    "micro_batch": 1,
+    "effective_batch": 32,
+    "epochs": 30,
+    "patience": 6,
+    "precision": "bf16"
+  }
+}

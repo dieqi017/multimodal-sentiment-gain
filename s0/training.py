@@ -62,14 +62,15 @@ def make_optimizer(model, config):
         if parameter.requires_grad:
             encoder = name.split(".", 1)[0] in {"text", "audio", "vision"}
             lr = config["encoder_lr" if encoder else "head_lr"]
-            decay = 0.0 if name.endswith(".bias") or name in norm_names else 0.01
+            no_decay = name.endswith((".bias", ".in_proj_bias")) or name in norm_names
+            decay = 0.0 if no_decay else config.get("weight_decay", 0.01)
             groups.setdefault((lr, decay), []).append(parameter)
     return torch.optim.AdamW([dict(params=params, lr=lr, weight_decay=decay)
                               for (lr, decay), params in groups.items()])
 
 
-def lr_schedule(optimizer, updates, smoke):
-    warmup = max(1, math.ceil(updates * 0.1))
+def lr_schedule(optimizer, updates, smoke, warmup_fraction=0.1):
+    warmup = max(1, math.ceil(updates * warmup_fraction))
 
     def factor(step):
         if smoke:
@@ -85,7 +86,8 @@ def use_bf16(device):
     return device.type == "cuda" and torch.cuda.is_bf16_supported(including_emulation=False)
 
 
-def train_epoch(model, loader, optimizer, scheduler, effective_batch, device, bf16):
+def train_epoch(model, loader, optimizer, scheduler, effective_batch, device, bf16,
+                *, per_clip_loss=None, max_grad_norm=1.0):
     model.train()
     optimizer.zero_grad(set_to_none=True)
     params = [parameter for parameter in model.parameters() if parameter.requires_grad]
@@ -95,7 +97,10 @@ def train_epoch(model, loader, optimizer, scheduler, effective_batch, device, bf
         labels = torch.tensor([sample["label"] for sample in batch], dtype=torch.float32, device=device)
         with torch.autocast(device.type, dtype=torch.bfloat16, enabled=bf16):
             prediction = model(batch)
-        loss = (prediction.float() - labels).square().sum()
+        if per_clip_loss is None:
+            loss = (prediction.float() - labels).square().sum()
+        else:
+            loss = per_clip_loss(prediction, labels).sum()
         if not torch.isfinite(loss).item():
             raise ValueError("non-finite training loss")
         loss.backward()
@@ -106,7 +111,7 @@ def train_epoch(model, loader, optimizer, scheduler, effective_batch, device, bf
             for parameter in params:
                 if parameter.grad is not None:
                     parameter.grad.div_(pending)
-            nn.utils.clip_grad_norm_(params, 1.0, error_if_nonfinite=True)
+            nn.utils.clip_grad_norm_(params, max_grad_norm, error_if_nonfinite=True)
             optimizer.step()
             scheduler.step()
             optimizer.zero_grad(set_to_none=True)
