@@ -1,6 +1,45 @@
 # multimodal-sentiment-gain
 
-多模态情感分析研究代码仓库。首阶段为 S0：比较文本单模态与三模态模型，分析音频、视觉的补充收益。
+多模态情感分析研究代码仓库。S0 比较文本单模态与三模态，官方测试与三 seed 分析已完成。S1 三条主导路径和拼接对照已完成中文 seed 42 全量开发验证。S2 收益预测尚未训练。中文首轮计划用 B 的 32 个视频四折选择收益头、门槛、温度与主方法，C 只做锁参评价与排序诊断。残差校正、区间裁剪与方向选路共用残差头。
+
+## GitHub 与 HPC 同步
+
+本地运行测试后提交并推送 GitHub，核对远端 main 的完整提交号。HPC 登录节点执行 `git fetch origin main`，从更新后的仓库用 `git clone --local --no-checkout` 创建独立副本，再用 `git checkout --detach` 固定到指定提交。核对 HEAD 和干净工作区后，从副本启动提交脚本。数据、缓存和运行目录仍由工作根目录提供。记录提交号与作业 ID，排队及运行期间保持副本不变。后续代码交付统一走 GitHub。
+
+## S2 首轮冻结导出
+
+在独立代码副本根目录运行以下脚本。工作根目录下应已有 multimodal-sentiment-gain、S0 缓存和 S1 原始作业目录。两个 SHA-256 按 paths、concat 顺序传入。
+
+```bash
+bash scripts/submit_s2_export.sh "$BASE" "$PATHS_SHA" "$CONCAT_SHA"
+```
+
+该入口锁定 S1 作业 3339855。先核验源文件、配置、清单和权重，再比对完整 C 的四列预测。成功后在 `runs/s2-export-<作业号>/` 保存 B 和 C 各自的 CSV、NPZ、汇总、校验文件和结果包。按 sample_id 对齐 384 维表征与预测。B 用于收益学习，C 仅评价。
+
+## S1 训练与开发诊断
+
+补充诊断使用 `python scripts/s1_null_check.py <paired.csv> <meta.csv>`，依赖 NumPy 与 pandas。
+
+在计算节点的 msa 环境中，从代码根目录运行。设置离线骨干缓存和数据路径后，先用下列入口核验 S0 的 hpc 缓存。每次独立运行选择新输出目录。
+
+```bash
+python -m scripts.s1_prepare_split --meta "$DATA/meta.csv" --output-dir "$OUT/split"
+python -u -m s1 --profile pilot --meta "$DATA/meta.csv" \
+    --split "$OUT/split/split_manifest.csv" --cache-manifest "$AUDIT/manifest.csv" \
+    --run-dir "$OUT/run"
+```
+
+`pilot` 取各组清单前 8/4/4/2 条（拟合、早停、主开发、与 B 同源开发），有效批量 4，训练 2 轮。`full` 使用 1802/405/509/138 条和 configs/s1.json 中的预算。两者均要求原生 CUDA BF16。断点恢复时用原目录、原参数和 `--resume` 再运行第二条命令，从最后完整轮次接续。作业提交脚本接收工作根目录及 pilot 或 full，可追加 `--micro-batch 2`。Slurm 续跑需传 `--resume 原作业ID` 并保留其他参数。正式首轮用 BF16、微批量 2、有效批量 32。
+
+每个模型的 curve.csv 记录学习曲线和资源，selection.json 记录 A 早停选模，best.pt 保存最优可训练参数，last.pt 用于恢复。paired.csv 保存完整 C 的逐片段预测和同源标记。c_main 和 c_all 分别输出六行 MAE 和 Pearson 矩阵。收益为 A 早停选出的最佳固定路径误差减各方法误差，95% 区间按源视频成组重采样 2,000 次。Oracle 并列保留全部赢家，预测列按 T、A、V 顺序取首个。推理计时含缓存读取与前向，排除模型加载和原始媒体解码。
+
+### 离线复核
+
+在已安装 NumPy、pandas 和 Matplotlib 的环境中运行 `python scripts/s1_analysis.py <结果包.tar.gz> <独立输出目录>`。使用本项目可信的 seed 42 full 包，要求 A 早停组预选 T。解包后生成 clips.csv、videos.csv、bands.csv 和 diagnostics.png。原包不含权重，后续导出 B 监督需保留对应的 paths/best.pt 及锁定骨干。
+
+## S0
+
+现有实现位于 `s0/`，配置为 `configs/s0.json`，测试位于 `tests/`。`scripts/s0_test_analysis.py` 可复算冻结测试协议的分层、收益尾部、跨 seed 重合、源视频分组区间与图表。
 
 ## 本机真实样本试跑
 
@@ -49,7 +88,7 @@ python -m s0 predict --manifest "$manifest" --checkpoint runs/hpc/tav/seed42/e1-
   --split valid --output runs/hpc/tav/seed42/e1-h1/valid.csv
 ```
 
-T-only 和 TAV 分别在 seed 42 的验证集比较编码器学习率 `1e-5 / 2e-5` 与头部学习率 `1e-4 / 3e-4` 的四种组合。分别固定验证 MAE 最优配置，再补 seed 2024、3407。固定协议后，使用各组 `best.pt` 和 `predict --split test --final-eval` 导出测试预测。比较多个 seed 时，`--text` 和 `--tav` 各接受多个预测 CSV，并用 `--manifest` 核验完整覆盖。
+S0 实际执行时，T-only 和 TAV 分别在 seed 42 的验证集比较编码器学习率 `1e-5 / 2e-5` 与头部学习率 `1e-4 / 3e-4` 的四种组合。胜出学习率为 T-only `1e-5 / 1e-4`、TAV `2e-5 / 3e-4`。补跑 seed 2024、3407 后，六个验证最佳模型已用 `predict --split test --final-eval` 导出测试预测。比较多个 seed 时，`--text` 和 `--tav` 各接受多个预测 CSV，并用 `--manifest` 核验完整覆盖。
 
 数据、权重、环境和运行产物由 Git 忽略。自动检查运行命令为 `python -m unittest discover -s tests -v`。
 
@@ -58,3 +97,13 @@ T-only 和 TAV 分别在 seed 42 的验证集比较编码器学习率 `1e-5 / 2e
 对同一样本、同一个多模态情感标签，计算 `delta_add = abs(pred_T - y) - abs(pred_TAV - y)`。正值表示三模态误差更小，负值表示文本单模态误差更小。
 
 该值用于诊断信息补充，后续主导路径切换收益需要另行定义和验证。
+
+## 最终测试产物分析
+
+输入目录包含 `paired.csv`、`summary.json`、`test_video_ids.csv`。脚本核对 1,034 条测试片段和三组 seed 的完整覆盖及汇总一致性，输出 JSON、分层 CSV 和图表。运行时需要 NumPy 与 Matplotlib。本地 msa 已安装 Matplotlib，environment.yml 的训练依赖未单独声明该分析依赖。
+
+```bash
+python -m scripts.s0_test_analysis /path/to/test_exports /path/to/analysis_output
+```
+
+本地项目工作区的实际输入为外层 `部分数据/S0测试集_3197955/`，结果与导师稿在外层 `报告/`。这些文件独立于此代码仓库管理。默认数据目录和示例运行目录可按部署位置修改。
