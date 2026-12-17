@@ -22,6 +22,12 @@ bash scripts/submit_s2_export.sh "$BASE" "$PATHS_SHA" "$CONCAT_SHA"
 
 从已核验的 Git 副本提交 `bash scripts/submit_s2_fit.sh "$BASE" "$REV"`。训练入口只读取 3342210 的 B.csv 和 B.npz，检查数据及视频四折哈希。锁定折外选轮、门槛、温度与 M5/M6 主方法后在全 B 重拟合。M7_mse 仅供敏感性分析。结果包包含折外预测、锁参记录、标准化参数和四份权重。折外分数用于选参，独立的 C 评价需另行运行。
 
+## S3 锁参开发评价
+
+本地核对 3343699 时，把日志恢复的 lock-from-log.json 与原包放在同一目录，运行 `python -m scripts.s2_verify <3342210目录> <3343699原包>`。在 HPC 独立副本执行 `bash scripts/submit_s3.sh "$BASE" "$REV"`。仅适用已冻结的这两次作业。评价前验证文件和 B 选参，C 不参与拟合。
+
+主结果取 report.json 的 main，M2 为均值，R 为 M5，minus_R 为各方法 MAE 减 R。预测表中动作 0/1/2 表示 T/A/V，收益头列 0/1 表示 A/V。曲线中 M4、M5 在覆盖范围内强制选辅助路，故全覆盖可不同于门槛决策。后缀 _A、_V 为逐辅助路排序。空分母记 N/A 或 null。冲突阈值 0.6 使用 1e-9 浮点容差。头部计时仅涵盖缓存上的计算。正式测试另行冻结。
+
 ## S1 训练与开发诊断
 
 补充诊断使用 `python scripts/s1_null_check.py <paired.csv> <meta.csv>`，依赖 NumPy 与 pandas。
