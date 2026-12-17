@@ -16,6 +16,12 @@ bash scripts/submit_s2_export.sh "$BASE" "$PATHS_SHA" "$CONCAT_SHA"
 
 该入口锁定 S1 作业 3339855。先核验源文件、配置、清单和权重，再比对完整 C 的四列预测。成功后在 `runs/s2-export-<作业号>/` 保存 B 和 C 各自的 CSV、NPZ、汇总、校验文件和结果包。按 sample_id 对齐 384 维表征与预测。B 用于收益学习，C 仅评价。
 
+## S2 收益头与残差对照
+
+本地使用 `python -m scripts.s2_audit <3342210原包> <split_manifest.csv> <meta.csv> <S1归档run目录>`，在原包目录生成 audit.json 和 folds.csv。仅使用本项目可信归档。
+
+从已核验的 Git 副本提交 `bash scripts/submit_s2_fit.sh "$BASE" "$REV"`。训练入口只读取 3342210 的 B.csv 和 B.npz，检查数据及视频四折哈希。锁定折外选轮、门槛、温度与 M5/M6 主方法后在全 B 重拟合。M7_mse 仅供敏感性分析。结果包包含折外预测、锁参记录、标准化参数和四份权重。折外分数用于选参，独立的 C 评价需另行运行。
+
 ## S1 训练与开发诊断
 
 补充诊断使用 `python scripts/s1_null_check.py <paired.csv> <meta.csv>`，依赖 NumPy 与 pandas。
