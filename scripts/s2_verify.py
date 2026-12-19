@@ -15,6 +15,21 @@ ARCHIVE = "cdaaebae86f58a8b9d60e33b2a4f6664348efe0470890e18c97045723cad61f6"
 HEADS = ("M4", "M5", "M7", "M7_mse")
 
 
+def verify_route(lock, p, o, y):
+    searches = {}
+    for k in ("M4", "M5", "M6"):
+        search = grid(p, o["M4" if k == "M4" else "M5"], y, k == "M6")
+        old = lock["parameters"][k]
+        require(search["value"] == old["value"], k)
+        np.testing.assert_allclose(search["mae"], old["mae"], atol=1e-12, rtol=0)
+        for v, score in search["grid"].items():
+            np.testing.assert_allclose(score, old["grid"][v], atol=1e-12, rtol=0)
+        searches[k] = search
+    route = min(("M5", "M6"), key=lambda k: searches[k]["mae"])
+    require(lock["R"] == route, "B OOF route mismatch")
+    return route
+
+
 def unpack(archive):
     require(sha256(archive) == ARCHIVE, "unexpected archive")
     with tarfile.open(archive) as tar:
@@ -108,17 +123,7 @@ def verify(data, root):
         with torch.no_grad():
             require(torch.isfinite(model((x - ck["mean"]) / ck["scale"])).all(), name)
         models[name] = (model, ck["mean"], ck["scale"])
-    for k in ("M4", "M5", "M6"):
-        search = grid(p, o["M4" if k == "M4" else "M5"], y, k == "M6")
-        old = lock["parameters"][k]
-        require(search["value"] == old["value"], k)
-        for v, score in search["grid"].items():
-            np.testing.assert_allclose(score, old["grid"][v], atol=1e-12, rtol=0)
-    require(
-        lock["R"] == "M5"
-        and lock["parameters"]["M5"]["mae"] <= lock["parameters"]["M6"]["mae"],
-        "R",
-    )
+    require(verify_route(lock, p, o, y) == "M5", "3343699 route")
     return lock, models, o, sums
 
 

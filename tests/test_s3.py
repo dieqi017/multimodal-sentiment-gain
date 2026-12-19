@@ -1,9 +1,49 @@
 import unittest
 import numpy as np
-from scripts.s3_eval import action, bootstrap, curve, decision, rank, outputs, table
+from scripts.s2_fit import grid, soft
+from scripts.s2_verify import verify_route
+from scripts.s3_eval import (action, bootstrap, compare_v2c, curve, decision,
+                             diagnostics, rank, outputs, table)
 
 
 class Evaluation(unittest.TestCase):
+    def test_soft_route_and_threshold(self):
+        p = np.tile([0., 1., -1.], (6, 1))
+        d = np.tile([0.01, -0.01], (6, 1))
+        y = soft(p, d, 0.05)
+        h = dict(M3=d, M4=d, M5=d, M7=np.zeros((6, 1)), M7_mse=np.zeros((6, 1)),
+                 calibrated=p * 0.5)
+        params = {key: grid(p, d, y, key == "M6") for key in ("M4", "M5", "M6")}
+        lock = dict(parameters=params, R="M6")
+        self.assertEqual(verify_route(lock, p, h, y), "M6")
+        self.assertEqual(params["M5"]["value"], "inf")
+        z, a = outputs(p, y, h, params)
+        np.testing.assert_array_equal(a["M5_zero"], 1)
+        np.testing.assert_array_equal(a["M5"], 0)
+        metrics = table(y, z, a, np.arange(6), route="M6")
+        self.assertGreater(metrics["M5"]["minus_R"], 0)
+        self.assertEqual(metrics["M6"]["minus_R_ci"], [0., 0.])
+        with np.errstate(invalid="ignore"):
+            diag = diagnostics(np.arange(6), y, p, h, d, z, a, route="M6", params=params)
+        self.assertEqual(diag["raw"]["R_mae"], 0)
+        self.assertAlmostEqual(diag["calibrated"]["R_mae"], float(y.mean() / 2))
+        self.assertNotIn("actions_R", diag)
+        np.testing.assert_array_equal(action(np.array([[0.01, 0], [0, 0.02]]), 0.01), [0, 2])
+
+    def test_paired_versions(self):
+        rows = [dict(sample_id=str(i), role="c_main", video_id=str(i),
+                     y=0., M2=0.4, M5=0.41) for i in range(4)]
+        z = {k: np.full(4, v) for k, v in dict(M2=.39, M6=.38, M8=.39, M9=.4).items()}
+        report = compare_v2c(rows, np.zeros(4), z, "M6", rows[::-1])
+        self.assertEqual(report["next"], "repeat_seeds")
+        self.assertAlmostEqual(report["differences"]["G2_minus_G1"], .02)
+        z["M6"][:] = .405
+        z["M2"][:] = .42
+        z["M8"][:] = z["M9"][:] = .415
+        self.assertEqual(compare_v2c(rows, np.zeros(4), z, "M6", rows)["next"], "diagnose")
+        with self.assertRaises(AssertionError):
+            compare_v2c(rows, np.ones(4), z, "M6", rows)
+
     def test_ranking(self):
         np.testing.assert_array_equal(rank(np.array([3, 1, 1])), [2, 0.5, 0.5])
         ids = np.array(["z", "a", "b"])

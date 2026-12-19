@@ -19,13 +19,18 @@ FIELDS = ("sample_id", "video_id", "clip_id", "split", "text", "label",
           "media_path", "media_sha256", "cache_path", "profile")
 
 
-def metadata(path):
+def metadata(path, *, splits=SPLITS):
     required = {"video_id", "clip_id", "text", "label", "mode"}
     rows, errors, seen = [], [], set()
     for number, row in enumerate(read_csv(path), 2):
         try:
             if not required.issubset(row):
                 raise ValueError("required fields: " + ", ".join(sorted(required)))
+            split = row["mode"].strip()
+            if split not in SPLITS:
+                raise ValueError(f"unknown split {split!r}")
+            if split not in splits:
+                continue
             video, clip = (row[name].strip() for name in ("video_id", "clip_id"))
             key = f"{video}/{clip}"
             if any(not part or part in (".", "..") or any(c in part for c in "/\\:") for part in (video, clip)):
@@ -33,9 +38,6 @@ def metadata(path):
             if key in seen:
                 raise ValueError(f"duplicate clip key {key}")
             seen.add(key)
-            split = row["mode"].strip()
-            if split not in SPLITS:
-                raise ValueError(f"unknown split {split!r}")
             label = float(row["label"])
             if not math.isfinite(label) or not -1 <= label <= 1:
                 raise ValueError("label outside [-1, 1]")
@@ -158,12 +160,15 @@ def prepare(data_root, profile, output_dir, allow_invalid=False):
     return audit
 
 
-def manifest_rows(path, profile):
-    rows = read_csv(path)
+def manifest_rows(path, profile, *, splits=SPLITS):
+    rows = []
     seen = set()
-    for row in rows:
+    for row in read_csv(path):
         if not set(FIELDS).issubset(row) or row["profile"] != profile or row["split"] not in SPLITS:
             raise ValueError("manifest schema or profile mismatch")
+        if row["split"] not in splits:
+            continue
+        rows.append(row)
         if row["sample_id"] in seen:
             raise ValueError(f"duplicate manifest sample: {row['sample_id']}")
         seen.add(row["sample_id"])

@@ -42,6 +42,9 @@ def outputs(p, y, h, params):
         for k in ("M3", "M4", "M5")
     }
     z = {k: p[index, act] for k, act in acts.items()}
+    if float(params["M5"]["value"]) != 0:
+        acts["M5_zero"] = action(h["M5"], 0)
+        z["M5_zero"] = p[index, acts["M5_zero"]]
     z.update(
         T=t,
         A=a,
@@ -65,7 +68,7 @@ def bootstrap(errors, videos):
     return totals[draw].sum(1) / count[draw].sum(1)[:, None]
 
 
-def table(y, z, acts, videos=None):
+def table(y, z, acts, videos=None, *, route="M5"):
     errors = {k: abs(pred - y) for k, pred in z.items()}
     result = {}
     if videos is not None:
@@ -81,7 +84,7 @@ def table(y, z, acts, videos=None):
             pearson=corr(z[k], y),
             gain_T=float(g.mean()),
             gain_mean=float((errors["M2"] - e).mean()),
-            minus_R=float((e - errors["M5"]).mean()),
+            minus_R=float((e - errors[route]).mean()),
             changed=int(changed.sum()),
             change_rate=float(changed.mean()),
             helped=int((g > 0).sum()),
@@ -92,7 +95,7 @@ def table(y, z, acts, videos=None):
         if videos is not None:
             for label, values in {
                 "mae": samples[k],
-                "minus_R": samples[k] - samples["M5"],
+                "minus_R": samples[k] - samples[route],
                 "gain_T": samples["T"] - samples[k],
                 "gain_mean": samples["M2"] - samples[k],
             }.items():
@@ -154,7 +157,7 @@ def curves(ids, y, p, h, z):
                 yield [k + "_" + name, "T", *row]
 
 
-def diagnostics(ids, y, p, h, d, z, acts):
+def diagnostics(ids, y, p, h, d, z, acts, *, route="M5", params=None):
     metrics = {}
     for k in ("M3", "M4", "M5"):
         for i, name in enumerate(("A", "V")):
@@ -171,14 +174,21 @@ def diagnostics(ids, y, p, h, d, z, acts):
             )
     for label, q in (("raw", p), ("calibrated", h["calibrated"])):
         e = abs(q - y[:, None])
+        if route == "M6":
+            prediction = soft(q, h["M5"], params["M6"]["value"])
+        else:
+            prediction = q[np.arange(len(y)), acts[route]]
         metrics[label] = dict(
             corr=np.corrcoef(q.T).tolist(),
             span=float(np.ptp(q, axis=1).mean()),
             oracle_gain=float((abs(q.mean(1) - y) - e.min(1)).mean()),
             mean_mae=float(abs(q.mean(1) - y).mean()),
-            R_mae=float(e[np.arange(len(y)), acts["M5"]].mean()),
+            R_mae=float(abs(prediction - y).mean()),
         )
-    metrics["actions_R"] = np.bincount(acts["M5"], minlength=3).tolist()
+    if route == "M5":
+        metrics["actions_R"] = np.bincount(acts[route], minlength=3).tolist()
+    else:
+        metrics["coverage_R"] = 1.0
     return metrics
 
 
@@ -214,7 +224,40 @@ def null_checks(y, p, videos, labels):
     return stats
 
 
-def evaluate(rows, y, p, d, h, params, labels, out):
+def compare_v2c(rows, y, z, route, reference):
+    """V2-C 与 3343756 配对，只在 C_main 上执行预定分流。"""
+    old = {r["sample_id"]: r for r in reference if r["role"] == "c_main"}
+    ids = [r["sample_id"] for r in rows]
+    require(len(old) == sum(r["role"] == "c_main" for r in reference)
+            and len(ids) == len(old) and set(ids) == old.keys(), "V1/V2-C IDs")
+    paired = [old[key] for key in ids]
+    videos = np.array([r["video_id"] for r in rows])
+    np.testing.assert_array_equal(videos, [r["video_id"] for r in paired])
+    np.testing.assert_array_equal(y, [float(r["y"]) for r in paired])
+    mean1, r1 = np.abs(matrix(paired, ["M2", "M5"]) - y[:, None]).T
+    r2 = abs(z[route] - y)
+    gain = abs(z["M2"] - y) - r2
+    diff = dict(G2=gain, H=r1-r2, J=mean1-r2, G2_minus_G1=gain-(mean1-r1),
+                D8=abs(z["M8"] - y)-r2, D9=abs(z["M9"] - y)-r2)
+    draws = bootstrap(np.column_stack(list(diff.values())), videos)
+    scores = {k: float(v.mean()) for k, v in diff.items()}
+    intervals = {k: np.quantile(col, [0.025, 0.975]).tolist()
+                 for k, col in zip(diff, draws.T, strict=True)}
+    outcome = "diagnose"
+    if (scores["G2"] >= 0.005 and scores["H"] > 0 and scores["J"] > 0
+            and scores["D8"] >= 0 and scores["D9"] >= 0):
+        outcome = "repeat_seeds" if intervals["G2"][0] > 0 else "exploratory_repeat"
+    return dict(R=route, differences=scores, ci=intervals, next=outcome)
+
+
+def evaluate(rows, y, p, d, h, params, labels, out, *, route="M5", v1_predictions=None):
+    require(route in ("M5", "M6"), "unknown route")
+    if v1_predictions is None:
+        require(route == "M5" and params["M5"]["value"] == 0, "V1 route or threshold")
+    else:
+        require(sha256(v1_predictions) ==
+                "e21983deded7c8501a69ee0fdd687b68fd2c051ae7a8eaeff183b986e210bd0f",
+                "3343756 predictions")
     ids = np.array([r["sample_id"] for r in rows])
     vids = np.array([r["video_id"] for r in rows])
     main = np.array([r["role"] == "c_main" for r in rows])
@@ -263,11 +306,11 @@ def evaluate(rows, y, p, d, h, params, labels, out):
         hh = {key: v[mask] for key, v in h.items()}
         report[k] = dict(
             n=int(mask.sum()),
-            metrics=table(y[mask], zz, aa, vids[mask] if k == "main" else None),
+            metrics=table(y[mask], zz, aa, vids[mask] if k == "main" else None, route=route),
         )
         if k in ("main", "overlap", "all"):
             report[k]["diagnostics"] = diagnostics(
-                ids[mask], y[mask], p[mask], hh, d[mask], zz, aa
+                ids[mask], y[mask], p[mask], hh, d[mask], zz, aa, route=route, params=params
             )
             save(
                 k + "_curves.csv",
@@ -284,7 +327,13 @@ def evaluate(rows, y, p, d, h, params, labels, out):
                 ],
                 curves(ids[mask], y[mask], p[mask], hh, zz),
             )
-    report["next"] = decision(report["main"]["metrics"])
+    if v1_predictions is None:
+        report["next"] = decision(report["main"]["metrics"])
+    else:
+        report["comparison"] = compare_v2c(
+            [r for r in rows if r["role"] == "c_main"], y[main],
+            {key: pred[main] for key, pred in z.items()}, route, read_csv(v1_predictions))
+        report["next"] = report["comparison"]["next"]
     report["null"] = null_checks(y[main], p[main], vids[main], labels[main])
     return report
 
@@ -319,13 +368,14 @@ def run(data, fit, meta, out):
     h["M3"] = np.tile(lock["mean_delta"], (len(y), 1))
     a, b = np.asarray(lock["calibration"]).T
     h["calibrated"] = p * a + b
-    report = evaluate(rows, y, p, d, h, params, labels, out)
+    report = evaluate(rows, y, p, d, h, params, labels, out, route=lock["R"])
     br, _, bp, by, bd = load_group(data, "B")
     bz, ba = outputs(bp, by, o, params)
     report["B_oof"] = dict(
-        metrics=table(by, bz, ba),
+        metrics=table(by, bz, ba, route=lock["R"]),
         diagnostics=diagnostics(
-            np.array([r["sample_id"] for r in br]), by, bp, o, bd, bz, ba
+            np.array([r["sample_id"] for r in br]), by, bp, o, bd, bz, ba,
+            route=lock["R"], params=params
         ),
     )
     report.update(

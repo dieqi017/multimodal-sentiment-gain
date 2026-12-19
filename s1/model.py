@@ -54,6 +54,48 @@ class DominantPath(nn.Module):
         return self.head(_masked_mean(enhanced, valid)).squeeze(-1)
 
 
+def masked_rms_norm(values, valid):
+    values = values.float().masked_fill(~valid.unsqueeze(-1), 0)
+    return values * torch.rsqrt(values.square().mean(-1, keepdim=True) + 1e-6)
+
+
+class V2CPath(DominantPath):
+    def __init__(self, config):
+        super().__init__(config)
+        width = config["projection_dim"]
+        self.bottlenecks = nn.ModuleList([
+            nn.Sequential(nn.Linear(width, 32), nn.GELU(), nn.Linear(32, width))
+            for _ in self.attention
+        ])
+
+    def components(self, primary, others):
+        query, valid = primary
+        query = query.masked_fill(~valid.unsqueeze(-1), 0)
+        contexts = []
+        for layer, bottleneck, (source, mask) in zip(
+                self.attention, self.bottlenecks, others, strict=True):
+            source = bottleneck(source.masked_fill(~mask.unsqueeze(-1), 0))
+            context, _ = layer(query, source, source, key_padding_mask=~mask, need_weights=False)
+            contexts.append(context)
+        return query, contexts
+
+    def merge(self, query, contexts, valid, keep):
+        primary = masked_rms_norm(query, valid)
+        first, second = (masked_rms_norm(context, valid) for context in contexts)
+        auxiliary = (first.masked_fill(~keep[:, 0, None, None], 0)
+                     + second.masked_fill(~keep[:, 1, None, None], 0)) * 0.25
+        return primary, auxiliary
+
+    def forward(self, primary, others):
+        _, valid = primary
+        query, contexts = self.components(primary, others)
+        keep = (torch.rand((len(query), 2), device=query.device) >= 0.30 if self.training
+                else torch.ones((len(query), 2), device=query.device, dtype=torch.bool))
+        main, auxiliary = self.merge(query, contexts, valid, keep)
+        enhanced = self.norm(main + auxiliary).masked_fill(~valid.unsqueeze(-1), 0)
+        return self.head(_masked_mean(enhanced, valid)).squeeze(-1)
+
+
 class S1Regressor(nn.Module):
     """输出 [batch, 3]（T、A、V 顺序）或 [batch, 1]（独立拼接对照）。"""
 
@@ -68,6 +110,9 @@ class S1Regressor(nn.Module):
                 SAMPLE_RATE, FRAME_COUNT, IMAGE_SIZE):
             raise ValueError("input settings incompatible with S0 preprocessing")
         model = config["model"]
+        variant = model.get("path_variant", "v1")
+        if variant not in ("v1", "v2c") or (variant == "v2c" and kind != "paths"):
+            raise ValueError(f"incompatible path variant: {variant}, {kind}")
         specs = config["backbones"]
         text, audio, image = (specs[name] for name in ("text", "audio", "vision"))
         self.tokenizer = AutoTokenizer.from_pretrained(text["id"], **_options(text))
@@ -92,7 +137,8 @@ class S1Regressor(nn.Module):
             size = backbone.config.hidden_size
             self.projections.append(nn.Sequential(nn.LayerNorm(size), nn.Linear(size, width), nn.GELU()))
         if kind == "paths":
-            self.paths = nn.ModuleList([DominantPath(model) for _ in range(3)])
+            path_type = V2CPath if variant == "v2c" else DominantPath
+            self.paths = nn.ModuleList([path_type(model) for _ in range(3)])
         else:
             self.head = regression_head(width * 3, model)
         self.train()
@@ -170,7 +216,9 @@ class S1Regressor(nn.Module):
         return sequences
 
     def forward(self, samples):
-        sequences = self.encode(samples)
+        return self.predict_projected(self.encode(samples))
+
+    def predict_projected(self, sequences):
         if self.kind == "concat":
             pooled = [_masked_mean(values, valid) for values, valid in sequences]
             return self.head(torch.cat(pooled, dim=1))

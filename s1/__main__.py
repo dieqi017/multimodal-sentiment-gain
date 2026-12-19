@@ -12,20 +12,24 @@ from s0.data import Clips, manifest_rows, metadata
 from s0.io import read_csv, sha256, write_json
 from s0.training import use_bf16
 from .diagnostics import diagnose
-from .training import evaluate, fit
+from .training import evaluate, fit, check_paths
 
 
 def datasets(args, config):
     ds = config["dataset"]
     if sha256(args.split) != ds["manifest_sha256"]:
         raise ValueError("frozen split SHA-256 mismatch")
-    original, errors = metadata(args.meta)
+    splits = ("train",) if args.paths_only else ("train", "valid")
+    original, errors = metadata(args.meta, splits=splits)
     if errors:
         raise ValueError(errors[0])
     source = {row["sample_id"]: row for row in original}
-    cache = {row["sample_id"]: row for row in manifest_rows(args.cache_manifest, "hpc")}
-    groups = {name: [] for name in ("a_fit", "a_early_stop", "c_main", "c_b_overlap")}
-    limits = {"a_fit": 8, "a_early_stop": 4, "c_main": 4, "c_b_overlap": 2}
+    cache = {row["sample_id"]: row for row in manifest_rows(args.cache_manifest, "hpc", splits=splits)}
+    expected = dict(a_fit=8, a_early_stop=4) if args.profile == "pilot" else dict(a_fit=1802, a_early_stop=405)
+    if not args.paths_only:
+        expected.update(dict(c_main=4, c_b_overlap=2) if args.profile == "pilot" else
+                        dict(c_main=509, c_b_overlap=138))
+    groups = {role: [] for role in expected}
     if (ds["train_role"], ds["early_stop_role"], ds["primary_dev_role"], ds["full_dev_roles"]) != (
             "a_fit", "a_early_stop", "c_main", ["c_main", "c_b_overlap"]):
         raise ValueError("incorrect S1 role assignment")
@@ -33,7 +37,9 @@ def datasets(args, config):
         key, role = row["sample_id"], row["role"]
         if role == "b_gain":
             continue
-        if args.profile == "pilot" and len(groups[role]) >= limits[role]:
+        if args.paths_only and role in ("c_main", "c_b_overlap"):
+            continue
+        if args.profile == "pilot" and len(groups[role]) >= expected[role]:
             continue
         item = cache[key]
         if any(row[field] != item[field] for field in ("video_id", "clip_id", "split")):
@@ -45,13 +51,12 @@ def datasets(args, config):
         if not (args.cache_manifest.parent / item["cache_path"]).is_file():
             raise FileNotFoundError(item["cache_path"])
         groups[role].append(dict(item, **row))
-    expected = limits if args.profile == "pilot" else dict(a_fit=1802, a_early_stop=405, c_main=509, c_b_overlap=138)
     if {role: len(group) for role, group in groups.items()} != expected:
         raise ValueError("S1 coverage mismatch")
     root = args.cache_manifest.parent
     return (Clips(groups["a_fit"], root, "train", True),
             Clips(groups["a_early_stop"], root, "train", True),
-            Clips(groups["c_main"] + groups["c_b_overlap"], root, "valid", True))
+            None if args.paths_only else Clips(groups["c_main"] + groups["c_b_overlap"], root, "valid", True))
 
 
 def execute(args):
@@ -63,6 +68,18 @@ def execute(args):
         cfg.update(epochs=2, effective_batch=4)
     if args.micro_batch is not None:
         cfg["micro_batch"] = args.micro_batch
+    if config["model"].get("path_variant", "v1") != "v1":
+        raise ValueError("use the V1 base configuration and select V2-C with --v2c")
+    if args.v2c:
+        if args.profile == "full":
+            if not args.v1_inputs or sha256(args.v1_inputs) != (
+                    "09fdd6d04fd83a8b88c5b570fd90ea3e5fa6131cdf000beef6b1149b1a437421"):
+                raise ValueError("expected original 3339855 inputs.json")
+            reference = json.loads(args.v1_inputs.read_text(encoding="utf-8"))
+            if (config != reference["config"] or sha256(args.cache_manifest) != reference["cache_sha256"]
+                    or sha256(args.meta) != reference["meta_sha256"]):
+                raise ValueError("V2-C requires the 3339855 inputs and budget, including --micro-batch 2")
+        config["model"]["path_variant"] = "v2c"
     if min(cfg[k] for k in ("epochs", "patience", "micro_batch", "effective_batch")) < 1 or (
             cfg["effective_batch"] % cfg["micro_batch"]):
         raise ValueError("invalid training budget")
@@ -72,6 +89,8 @@ def execute(args):
     inputs = dict(config=config, profile=args.profile, cache_sha256=sha256(args.cache_manifest),
                   meta_sha256=sha256(args.meta), gpu=torch.cuda.get_device_name(),
                   torch_version=str(torch.__version__))
+    if args.paths_only:
+        inputs["scope"] = "paths_only"
     root = Path(__file__).resolve().parents[1]
     inputs["source_sha256"] = {
         path.relative_to(root).as_posix(): sha256(path)
@@ -85,6 +104,11 @@ def execute(args):
     else:
         run.mkdir(parents=True, exist_ok=False)
         write_json(snapshot, inputs)
+    if args.paths_only:
+        selection = fit("paths", run / "paths", inputs, train, early)
+        check_paths(run, inputs, early, selection)
+        print(f"S1_PATHS_{args.profile.upper()}_OK", run, os.environ.get("SLURM_JOB_ID", "local"))
+        return
     print(args.profile, inputs, len(train), len(early), len(dev), flush=True)
     selection = {}
     for kind in ("paths", "concat"):
@@ -108,7 +132,11 @@ def main():
     parser.add_argument("--run-dir", type=Path, required=True)
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--micro-batch", type=int)
+    parser.add_argument("--paths-only", action="store_true")
+    parser.add_argument("--v2c", action="store_true", help="train the frozen V2-C paths")
+    parser.add_argument("--v1-inputs", type=Path, help="original 3339855 inputs.json for V2-C full")
     args = parser.parse_args()
+    args.paths_only |= args.v2c
     args.run_dir.parent.mkdir(parents=True, exist_ok=True)
     with FileLock(str(args.run_dir) + ".lock", timeout=0):
         execute(args)

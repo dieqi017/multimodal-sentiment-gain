@@ -5,10 +5,11 @@ import time
 import numpy as np
 import torch
 
-from s0.io import read_csv, write_csv, write_json
+from s0.io import read_csv, sha256, write_csv, write_json
 from s0.training import (load, load_weights, lr_schedule, make_loader, make_optimizer,
                          restore_rng, rng_state, save, seed_all, train_epoch, trainable_weights)
 from .model import S1Regressor, regression_loss
+from .interventions import measure, summarize
 
 
 @torch.inference_mode()
@@ -115,13 +116,49 @@ def fit(kind, run, inputs, train, early):
     return summary
 
 
-def evaluate(kind, run, inputs, dev):
+def restore_best(kind, run, inputs):
     state = load(run / "best.pt")
     if state["inputs"] != inputs or state["kind"] != kind:
         raise ValueError("wrong best checkpoint")
     config = inputs["config"]
     model = S1Regressor(kind, config).cuda()
     load_weights(model, state["weights"])
+    return model.eval(), state["epoch"]
+
+
+@torch.inference_mode()
+def check_paths(run, inputs, early, selection):
+    model, epoch = restore_best("paths", run / "paths", inputs)
+    if epoch != selection["best_epoch"]:
+        raise ValueError("selected epoch mismatch")
+    micro = inputs["config"]["training"]["micro_batch"]
+    predictions, effects, norms, ids = [], [], [], []
+    for batch in make_loader(early, micro, 0, False):
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            baseline, changes, rms = measure(model, batch)
+        ids.extend(sample["sample_id"] for sample in batch)
+        predictions.append(baseline.cpu())
+        effects.append(changes.cpu())
+        if rms is not None:
+            norms.append(rms.cpu())
+    if ids != [row["sample_id"] for row in early.rows] or len(set(ids)) != len(early):
+        raise ValueError("early reload ID mismatch")
+    p = torch.cat(predictions).numpy().astype(float)
+    y = np.array([float(row["label"]) for row in early.rows])
+    mae = np.abs(p - y[:, None]).mean(0)
+    np.testing.assert_allclose(mae, [selection["early_mae"][k] for k in "TAV"], rtol=0, atol=1e-10)
+    report = summarize(torch.cat(effects), torch.cat(norms) if norms else None)
+    rows = [dict(sample_id=key, **dict(zip("TAV", pred, strict=True)))
+            for key, pred in zip(ids, p, strict=True)]
+    write_csv(run / "early_predictions.csv", list(rows[0]), rows)
+    write_json(run / "paths_reload.json", dict(
+        selection=selection, reload_mae=mae.tolist(), role="a_early_stop", count=len(ids),
+        checkpoint_sha256=sha256(run / "paths" / "best.pt"), interventions=report))
+
+
+def evaluate(kind, run, inputs, dev):
+    model, _ = restore_best(kind, run, inputs)
+    config = inputs["config"]
     torch.cuda.synchronize()
     start = time.perf_counter()
     outputs = predict(model, dev, config["training"]["micro_batch"])
